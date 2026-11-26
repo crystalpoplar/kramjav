@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.slf4j.Logger;
@@ -131,7 +132,7 @@ public class OllamaAiService {
 					booleanValue = extractJsonPrimitive(text, "boolean");
 				}
 				if (booleanValue != null) {
-					String normalized = booleanValue.trim().toLower();
+					String normalized = booleanValue.trim().toLowerCase(Locale.ROOT);
 					if ("true".equals(normalized) || "yes".equals(normalized)) {
 						return new DecisionResponse(true, null, certainty);
 					}
@@ -346,7 +347,7 @@ public class OllamaAiService {
 		if (message == null) {
 			return false;
 		}
-		String lower = message.toLowerCase();
+		String lower = message.toLowerCase(Locale.ROOT);
 		return lower.contains("no user query found in messages")
 			|| lower.contains("jinja exception")
 			|| lower.contains("invalid request")
