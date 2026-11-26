@@ -23,7 +23,7 @@ The service starts on `http://localhost:8080`.
 - `POST /api/v1/ai/chat` — send a prompt or message list to the local Ollama service
 - `POST /api/v1/decision` (also `/api/v1/ai/decision`) — ask Ollama for a yes/no or multiple-choice decision
 
-By default, AI requests are rejected while this PC has recent local user activity so Ollama load can be offloaded to another machine. Disable this by setting `ollama.reject-requests-when-pc-active=false`. The activity lookback window is configured with `ollama.activity-window-seconds` (default: `60`).
+PC activity gating is disabled by default. To reject AI requests while this PC has recent local user activity, set `ollama.reject-requests-when-pc-active=true`. The activity lookback window is configured with `ollama.activity-window-seconds` (default: `60`).
 
 Requests to Ollama also time out after `ollama.request-timeout-seconds` (default: `20`), and if the request hangs or the response is invalid the service performs a best-effort reset by issuing `ollama stop <model>` before retrying once (the retry naturally reloads the model).
 

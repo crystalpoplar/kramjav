@@ -73,7 +73,9 @@ public class OllamaAiService {
 		}
 	}
 
-		public DecisionResponse decide(DecisionRequest request) {
+	public DecisionResponse decide(DecisionRequest request) {
+		long startedNanos = System.nanoTime();
+		try {
 			if (request == null) {
 				throw new IllegalArgumentException("A request body is required.");
 			}
@@ -87,130 +89,118 @@ public class OllamaAiService {
 			}
 
 			Map<String, String> choices = request.normalizedChoices();
-			String systemPrompt;
-			if (choices.isEmpty()) {
-				systemPrompt = "You make yes-or-no decisions. Answer only with valid JSON in this exact shape: "
-					+ "{\"boolean\":true,\"certainty\":97}. Replace true with false when appropriate. "
-					+ "Certainty must be an integer from 0 to 100.";
-			} else {
-				StringBuilder choiceDescriptions = new StringBuilder();
-				for (Map.Entry<String, String> choice : choices.entrySet()) {
-					choiceDescriptions.append(choice.getKey()).append("=").append(choice.getValue()).append("; ");
-				}
-				systemPrompt = "You classify text into exactly one choice. Answer only with valid JSON in this exact shape: "
-					+ "{\"choice\":\"KEY\",\"certainty\":91}. Choose only from these keys: "
-					+ choiceDescriptions + "Certainty must be an integer from 0 to 100.";
+			Map<String, Object> question = new HashMap<>();
+			question.put("type", choices.isEmpty() ? "noul" : "choice");
+			question.put("instructions", ask.trim());
+			if (!choices.isEmpty()) {
+				question.put("criteria", choices);
 			}
 
-			AiRequest aiRequest = new AiRequest(
-				request.model(),
-				prompt + "\n\nQuestion: " + ask.trim(),
-				null,
-				systemPrompt
+			rejectIfPcIsActive();
+			String model = resolveModel(request.model());
+			Map<String, Object> payload = Map.of(
+				"model", model,
+				"state", prompt,
+				"questions", Map.of("q1", question)
 			);
-			AiResponse response = generate(aiRequest);
-			return parseDecision(response.response(), choices);
-		}
-
-		private DecisionResponse parseDecision(String response, Map<String, String> choices) {
+			DecisionResponse response = callDecisionWithRetry(payload, model, choices, 1);
 			if (response == null) {
-				throw new IllegalStateException("Ollama returned an invalid decision response.");
+				throw new IllegalStateException("Ollama returned an invalid decision response for model '" + model + "'.");
 			}
-			String text = response.trim();
-			if (text.startsWith("```")) {
-				text = text.replaceAll("(?s)^```(?:json)?\\s*", "").replaceAll("(?s)\\s*```$", "").trim();
-			}
+			metricsRecorder.recordSuccess(Duration.ofNanos(System.nanoTime() - startedNanos).toMillis());
+			return response;
+		} catch (RuntimeException ex) {
+			metricsRecorder.recordFailure(classifyFailure(ex), Duration.ofNanos(System.nanoTime() - startedNanos).toMillis());
+			throw ex;
+		}
+	}
 
-			int certainty = parseJsonInteger(text, "certainty");
-			if (certainty < 0 || certainty > 100) {
-				certainty = 0;
+	private DecisionResponse callDecisionWithRetry(
+		Map<String, Object> payload,
+		String model,
+		Map<String, String> choices,
+		int attempt
+	) {
+		try {
+			Map<String, Object> response = restClient.post()
+				.uri("/v1/systemone")
+				.contentType(MediaType.APPLICATION_JSON)
+				.body(payload)
+				.retrieve()
+				.body(Map.class);
+			DecisionResponse decision = extractDecision(response, choices);
+			if (decision != null) {
+				return decision;
 			}
-
-			if (choices.isEmpty()) {
-				String booleanValue = parseJsonString(text, "boolean");
-				if (booleanValue == null) {
-					booleanValue = extractJsonPrimitive(text, "boolean");
-				}
-				if (booleanValue != null) {
-					String normalized = booleanValue.trim().toLowerCase(Locale.ROOT);
-					if ("true".equals(normalized) || "yes".equals(normalized)) {
-						return new DecisionResponse(true, null, certainty);
-					}
-					if ("false".equals(normalized) || "no".equals(normalized)) {
-						return new DecisionResponse(false, null, certainty);
-					}
-				}
-				throw new IllegalStateException("Ollama returned an invalid yes-or-no decision.");
+		} catch (RestClientException ex) {
+			log.error("Ollama decision request failed for model {}. Error: {}", model, ex.getMessage(), ex);
+			if (attempt <= 1) {
+				restartModel(model);
+				return callDecisionWithRetry(payload, model, choices, attempt + 1);
 			}
-
-			String choice = parseJsonString(text, "choice");
-			if (choice != null) {
-				choice = choice.trim();
-				if (choices.containsKey(choice)) {
-					return new DecisionResponse(null, choice, certainty);
-				}
-			}
-			for (String key : choices.keySet()) {
-				if (text.matches("(?is).*\\b" + java.util.regex.Pattern.quote(key) + "\\b.*")) {
-					return new DecisionResponse(null, key, certainty);
-				}
-			}
-			throw new IllegalStateException("Ollama returned an invalid choice decision.");
+			throw new IllegalStateException("Unable to reach the local Ollama decision endpoint at " + properties.baseUrl(), ex);
 		}
 
-		private int parseJsonInteger(String text, String key) {
-			java.util.regex.Matcher matcher = java.util.regex.Pattern
-				.compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+)")
-				.matcher(text);
-			if (matcher.find()) {
-				try {
-					return Integer.parseInt(matcher.group(1));
-				} catch (NumberFormatException ignored) {
-					return 0;
-				}
-			}
-			return 0;
+		if (attempt <= 1) {
+			log.warn("Invalid Ollama decision response for model {}. Attempting best-effort restart and retry.", model);
+			restartModel(model);
+			return callDecisionWithRetry(payload, model, choices, attempt + 1);
+		}
+		return null;
+	}
+
+	private DecisionResponse extractDecision(Map<String, Object> response, Map<String, String> choices) {
+		if (response == null || !(response.get("answers") instanceof Map<?, ?> answers)
+			|| !(answers.get("q1") instanceof Map<?, ?> answer)) {
+			return null;
 		}
 
-		private String parseJsonString(String text, String key) {
-			java.util.regex.Matcher matcher = java.util.regex.Pattern
-				.compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]*)\"")
-				.matcher(text);
-			return matcher.find() ? matcher.group(1) : null;
+		if (choices.isEmpty()) {
+			if (!(answer.get("noul") instanceof Number probability)) {
+				return null;
+			}
+			double yesProbability = probability.doubleValue();
+			boolean result = yesProbability >= 0.5;
+			double confidence = result ? yesProbability : 1.0 - yesProbability;
+			return new DecisionResponse(result, null, Math.clamp((int) Math.round(confidence * 100), 0, 100));
 		}
 
-		private String extractJsonPrimitive(String text, String key) {
-			java.util.regex.Matcher matcher = java.util.regex.Pattern
-				.compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*(true|false)")
-				.matcher(text);
-			return matcher.find() ? matcher.group(1) : null;
+		Object choiceValue = answer.get("choice");
+		Object confidenceValue = answer.get("confidence");
+		if (!(choiceValue instanceof String choice) || !choices.containsKey(choice)) {
+			return null;
 		}
+		int certainty = confidenceValue instanceof Number confidence
+			? Math.clamp((int) Math.round(confidence.doubleValue() * 100), 0, 100)
+			: 0;
+		return new DecisionResponse(null, choice, certainty);
+	}
 
-		private String classifyFailure(Throwable failure) {
-			if (failure == null) {
-				return "unknown";
-			}
-			if (failure instanceof ServiceBusyException) {
-				return "service-busy";
-			}
-			if (failure instanceof IllegalArgumentException) {
-				return "invalid-request";
-			}
-			if (failure instanceof IllegalStateException) {
-				String message = failure.getMessage();
-				if (message != null && message.toLowerCase().contains("ollama")) {
-					return "ollama-unavailable";
-				}
-				return "invalid-response";
-			}
-			if (failure instanceof RestClientException) {
+	private String classifyFailure(Throwable failure) {
+		if (failure == null) {
+			return "unknown";
+		}
+		if (failure instanceof ServiceBusyException) {
+			return "service-busy";
+		}
+		if (failure instanceof IllegalArgumentException) {
+			return "invalid-request";
+		}
+		if (failure instanceof IllegalStateException) {
+			String message = failure.getMessage();
+			if (message != null && message.toLowerCase(Locale.ROOT).contains("ollama")) {
 				return "ollama-unavailable";
 			}
-			Throwable cause = failure.getCause();
-			if (cause != null && cause != failure) {
-				return classifyFailure(cause);
-			}
-			return failure.getClass().getSimpleName();
+			return "invalid-response";
+		}
+		if (failure instanceof RestClientException) {
+			return "ollama-unavailable";
+		}
+		Throwable cause = failure.getCause();
+		if (cause != null && cause != failure) {
+			return classifyFailure(cause);
+		}
+		return failure.getClass().getSimpleName();
 	}
 
 	private void validateUserMessages(List<AiRequest.Message> messages) {
@@ -278,6 +268,7 @@ public class OllamaAiService {
 
 		Duration activityWindow = Duration.ofSeconds(properties.activityWindowSeconds());
 		if (pcActivityDetector.hasRecentUserInput(activityWindow)) {
+			log.warn("Rejecting Ollama request because user input was detected within the configured {} second activity window.", properties.activityWindowSeconds());
 			throw new ServiceBusyException("Request rejected because this PC is active and Ollama offload is enabled.");
 		}
 	}
@@ -300,7 +291,7 @@ public class OllamaAiService {
 		if (role == null || role.isBlank()) {
 			return "user";
 		}
-		String normalized = role.trim().toLowerCase();
+		String normalized = role.trim().toLowerCase(Locale.ROOT);
 		if ("assistant".equals(normalized) || "tool".equals(normalized) || "system".equals(normalized) || "user".equals(normalized)) {
 			return normalized;
 		}
