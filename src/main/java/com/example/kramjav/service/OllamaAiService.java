@@ -16,6 +16,7 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
 import com.example.kramjav.web.AiRequest;
+import com.example.kramjav.web.DecisionRequest;
 
 @Service
 public class OllamaAiService {
@@ -71,7 +72,120 @@ public class OllamaAiService {
 		}
 	}
 
-	private String classifyFailure(Throwable failure) {
+		public DecisionResponse decide(DecisionRequest request) {
+			if (request == null) {
+				throw new IllegalArgumentException("A request body is required.");
+			}
+			String prompt = request.normalizedPrompt();
+			if (prompt == null) {
+				throw new IllegalArgumentException("Provide a prompt, text, or user message.");
+			}
+			String ask = request.ask();
+			if (ask == null || ask.isBlank()) {
+				throw new IllegalArgumentException("Provide the question in the ask field.");
+			}
+
+			Map<String, String> choices = request.normalizedChoices();
+			String systemPrompt;
+			if (choices.isEmpty()) {
+				systemPrompt = "You make yes-or-no decisions. Answer only with valid JSON in this exact shape: "
+					+ "{\"boolean\":true,\"certainty\":97}. Replace true with false when appropriate. "
+					+ "Certainty must be an integer from 0 to 100.";
+			} else {
+				StringBuilder choiceDescriptions = new StringBuilder();
+				for (Map.Entry<String, String> choice : choices.entrySet()) {
+					choiceDescriptions.append(choice.getKey()).append("=").append(choice.getValue()).append("; ");
+				}
+				systemPrompt = "You classify text into exactly one choice. Answer only with valid JSON in this exact shape: "
+					+ "{\"choice\":\"KEY\",\"certainty\":91}. Choose only from these keys: "
+					+ choiceDescriptions + "Certainty must be an integer from 0 to 100.";
+			}
+
+			AiRequest aiRequest = new AiRequest(
+				request.model(),
+				prompt + "\n\nQuestion: " + ask.trim(),
+				null,
+				systemPrompt
+			);
+			AiResponse response = generate(aiRequest);
+			return parseDecision(response.response(), choices);
+		}
+
+		private DecisionResponse parseDecision(String response, Map<String, String> choices) {
+			if (response == null) {
+				throw new IllegalStateException("Ollama returned an invalid decision response.");
+			}
+			String text = response.trim();
+			if (text.startsWith("```")) {
+				text = text.replaceAll("(?s)^```(?:json)?\\s*", "").replaceAll("(?s)\\s*```$", "").trim();
+			}
+
+			int certainty = parseJsonInteger(text, "certainty");
+			if (certainty < 0 || certainty > 100) {
+				certainty = 0;
+			}
+
+			if (choices.isEmpty()) {
+				String booleanValue = parseJsonString(text, "boolean");
+				if (booleanValue == null) {
+					booleanValue = extractJsonPrimitive(text, "boolean");
+				}
+				if (booleanValue != null) {
+					String normalized = booleanValue.trim().toLower();
+					if ("true".equals(normalized) || "yes".equals(normalized)) {
+						return new DecisionResponse(true, null, certainty);
+					}
+					if ("false".equals(normalized) || "no".equals(normalized)) {
+						return new DecisionResponse(false, null, certainty);
+					}
+				}
+				throw new IllegalStateException("Ollama returned an invalid yes-or-no decision.");
+			}
+
+			String choice = parseJsonString(text, "choice");
+			if (choice != null) {
+				choice = choice.trim();
+				if (choices.containsKey(choice)) {
+					return new DecisionResponse(null, choice, certainty);
+				}
+			}
+			for (String key : choices.keySet()) {
+				if (text.matches("(?is).*\\b" + java.util.regex.Pattern.quote(key) + "\\b.*")) {
+					return new DecisionResponse(null, key, certainty);
+				}
+			}
+			throw new IllegalStateException("Ollama returned an invalid choice decision.");
+		}
+
+		private int parseJsonInteger(String text, String key) {
+			java.util.regex.Matcher matcher = java.util.regex.Pattern
+				.compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+)")
+				.matcher(text);
+			if (matcher.find()) {
+				try {
+					return Integer.parseInt(matcher.group(1));
+				} catch (NumberFormatException ignored) {
+					return 0;
+				}
+			}
+			return 0;
+		}
+
+		private String parseJsonString(String text, String key) {
+			java.util.regex.Matcher matcher = java.util.regex.Pattern
+				.compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]*)\"")
+				.matcher(text);
+			return matcher.find() ? matcher.group(1) : null;
+		}
+
+		private String extractJsonPrimitive(String text, String key) {
+			java.util.regex.Matcher matcher = java.util.regex.Pattern
+				.compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*(true|false)")
+				.matcher(text);
+			return matcher.find() ? matcher.group(1) : null;
+		}
+
+		private String classifyFailure(Throwable failure) {
 			if (failure == null) {
 				return "unknown";
 			}

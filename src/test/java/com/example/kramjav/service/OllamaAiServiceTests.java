@@ -13,8 +13,25 @@ import org.junit.jupiter.api.Test;
 import org.springframework.web.client.RestClient;
 
 import com.example.kramjav.web.AiRequest;
+import com.example.kramjav.web.DecisionRequest;
 
 class OllamaAiServiceTests {
+
+	@Test
+	void decideRejectsRequestsWithoutPromptOrAsk() {
+		OllamaAiService service = new OllamaAiService(
+			RestClient.builder().build(),
+			defaultProperties(false),
+			window -> false
+		);
+
+		assertThrows(IllegalArgumentException.class, () -> service.decide(
+			new DecisionRequest(null, null, null, "Is a refund being requested?", null, null, null)
+		));
+		assertThrows(IllegalArgumentException.class, () -> service.decide(
+			new DecisionRequest(null, "Refund requested twice.", null, null, null, null, null)
+		));
+	}
 
 	private static OllamaProperties defaultProperties(boolean rejectRequestsWhenPcActive) {
 		return new OllamaProperties(
